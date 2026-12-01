@@ -4,111 +4,113 @@ features.py -- sentence-level feature extraction.
 Public API
 ----------
 featurize(rec, prev=None, next_=None, opts=None) -> dict[str, float]
-
-    rec    : one record from sentences.jsonl (dict)
-    prev   : the previous record in the SAME paper, or None
-    next_  : the next record in the SAME paper, or None
-    opts   : set/list of feature-group names to enable.
-             None means DEFAULT_OPTS (currently: {"w"}).
-
-Each feature is a string key -> float value. Features from different
-groups live in disjoint namespaces via their prefix ("w=", "bi=", ...),
-so a single flat dict is enough for DictVectorizer / torch.
-
-Design note
------------
-Adding a new feature group later should require only:
-  1. writing one function with signature (rec, prev, next_) -> dict
-  2. registering it in FEATURE_GROUPS under its prefix name
-No change to featurize() itself. Today only "w" (unigram) is wired.
 """
-
 import json
 import re
 from pathlib import Path
 
-from numpy.ma.core import shape
-
 SENT_PATH = Path("sentences.jsonl")
 
+# \w matches Unicode letters (e.g., Greek letters) and digits.
+_TOKEN_RE = re.compile(r"\w+(?:['\u2019\.]\w+)*|[^\s]")
 
-# ---------------------------------------------------------------- tokenizer
-# One regex that handles the three things we care about today:
-#   - words, including internal apostrophes ("don't", "film's")
-#   - numbers, including a decimal part ("3.5", "2019")
-#   - any other non-space char as its own token (punctuation)
-# The step-1 output already has punctuation spaced out, but this works
-# either way, so we don't depend on that property.
-_TOKEN_RE = re.compile(r"[a-zA-Z0-9]+(?:['\u2019\.][a-zA-Z0-9]+)*|[^\s]")
-
-
-def tokenize(text: str):
-    """Return a lowercased token list for `text`."""
-    return [t.lower() for t in _TOKEN_RE.findall(text)]
-
+def tokenize(text: str, lowercase: bool = True):
+    """Return a token list for `text`."""
+    tokens = _TOKEN_RE.findall(text)
+    if lowercase:
+        return [t.lower() for t in tokens]
+    return tokens
 
 # ---------------------------------------------------------------- group: w
 def feat_w(rec, prev, next_):
-    """Unigram presence. 'the film .' -> {'w=the':1.0, 'w=film':1.0, 'w=.':1.0}
-
-    Binary (presence), not term frequency: a word that appears twice still
-    contributes 1.0. If we ever want tf instead, swap the assignment below
-    for `feats[k] = feats.get(k, 0.0) + 1.0`.
-    """
+    """Unigram presence."""
     feats = {}
-    for tok in tokenize(rec["text"]):
+    for tok in tokenize(rec["text"], lowercase=True):
         feats[f"w={tok}"] = 1.0
     return feats
 
+# ---------------------------------------------------------------- group: chem
+def feat_chem(rec, prev, next_):
+    """Word shape for tokens containing digits, preserving case and collapsing repeats."""
+    feats = {}
+    for tok in tokenize(rec["text"], lowercase=False):
+        if any(c.isdigit() for c in tok):
+            shape = "".join("d" if c.isdigit() else "X" if c.isupper() else "x" if c.islower() else c for c in tok)
+            collapsed_shape = re.sub(r'(.)\1+', r'\1', shape)
+            feats[f"chem={collapsed_shape}"] = 1.0
+    return feats
+
+# ---------------------------------------------------------------- group: reg
+def feat_reg(rec, prev, next_):
+    """Region feature (title / abstract / body)."""
+    feats = {}
+    region = rec.get("region")
+    if region:
+        feats[f"reg={region}"] = 1.0
+    return feats
+
+# ---------------------------------------------------------------- group: sec
+def feat_sec(rec, prev, next_):
+    """Section header classification."""
+    feats = {}
+    header = rec.get("header", "").lower()
+
+    if not header:
+        section = "none"
+    elif re.search(r"introduction", header):
+        section = "intro"
+    elif re.search(r"experimental|materials|method|synthesis|preparation", header):
+        section = "exp"
+    elif re.search(r"computational|theory|calculation|model", header):
+        section = "theory"
+    elif re.search(r"result|discussion", header):
+        section = "results"
+    elif re.search(r"conclusion|summary|concluding", header):
+        section = "concl"
+    else:
+        section = "other"
+
+    feats[f"sec={section}"] = 1.0
+    return feats
+
+# ---------------------------------------------------------------- group: pos
+def feat_pos(rec, prev, next_):
+    """Relative position in the paper, bucket 0-9 (max 9)."""
+    feats = {}
+    idx = rec.get("idx", 0)
+    total = rec.get("n_in_paper", 1)
+    if total > 0:
+        pos = int((idx / total) * 10)
+        pos = min(9, max(0, pos))
+        feats[f"pos={pos}"] = 1.0
+    return feats
+
+# ---------------------------------------------------------------- group: bi
+def feat_bi(rec, prev, next_):
+    """Bigram features using make_bigrams (Standard zip implementation)."""
+    feats = {}
+    tokens = tokenize(rec["text"], lowercase=True)
+    # bigrams logic reproduced
+    bigrams = zip(tokens, tokens[1:])
+    for w1, w2 in bigrams:
+        feats[f"bi={w1}_{w2}"] = 1.0
+    return feats
 
 # ---------------------------------------------------------------- registry
-# Keys are the group names used in `opts`; values are group functions.
-# Only implemented groups are listed here. Enabling an unregistered group
-# raises a clear error in featurize() rather than silently doing nothing.
-#
-# Future groups, sketched for reference (each gets its own prefix):
-#   "bi"    -> bigrams                  ("bi=the_film")
-#   "reg"   -> region                    ("reg=body")
-#   "sec"   -> header class              ("sec=intro" / "sec=methods" / ...)
-#   "pos"   -> relative position, 1..10 ("pos=3")
-#   "cite"  -> n_ref bucket             ("cite=0" / "cite=1" / "cite=2+")
-#   "fig"   -> has xref                 ("fig=0" / "fig=1")
-#   "chem"  -> sb/sp presence + shape   ("chem=sb", "chem=shape:Dw")
-#   "hedge" -> hedge-cue hits           ("hedge=may")
-#   "len"   -> sentence-length bucket   ("len=short" / "len=mid" / "len=long")
-#   "ctx"   -> prev/next words          ("prev_w=the", "next_w=film")
 FEATURE_GROUPS = {
     "w": feat_w,
+    "chem": feat_chem,
+    "reg": feat_reg,
+    "sec": feat_sec,
+    "pos": feat_pos,
+    "bi": feat_bi,
 }
 
 DEFAULT_OPTS = frozenset({"w"})
 
-
-
-def feature_chem(rec, prev, next_):
-    feats = {}
-    for tok in tokenize(rec["text"]):
-        if any(c.isdigit() for c in tok):
-            shape = "".join("d" if c.isdigit() else "x" if c.isalpha() else c for c in tok)
-            feats[f"shape={shape}"] = 1.0
-    return feats
-
-
 # ---------------------------------------------------------------- entry point
 def featurize(rec, prev=None, next_=None, opts=None):
-    """Turn one sentence record into a feature dict.
-
-    Parameters
-    ----------
-    rec    : dict, one line of sentences.jsonl
-    prev   : dict or None, previous sentence in the same paper
-    next_  : dict or None, next sentence in the same paper
-    opts   : iterable of group names, or None for DEFAULT_OPTS
-
-    Returns
-    -------
-    dict[str, float]
-    """
+    """Turn one sentence record into a feature dict."""
     if opts is None:
         opts = DEFAULT_OPTS
 
@@ -116,28 +118,17 @@ def featurize(rec, prev=None, next_=None, opts=None):
     for group in opts:
         fn = FEATURE_GROUPS.get(group)
         if fn is None:
-            raise ValueError(
-                f"unknown or not-yet-implemented feature group: {group!r}. "
-                f"known groups: {sorted(FEATURE_GROUPS)}"
-            )
+            raise ValueError(f"unknown feature group: {group!r}")
         feats.update(fn(rec, prev, next_))
     return feats
 
-
-# ---------------------------------------------------------------- smoke test
 if __name__ == "__main__":
     import itertools
-
-    if not SENT_PATH.exists():
-        raise SystemExit(f"{SENT_PATH} not found -- run load_data.py first")
-
     with SENT_PATH.open(encoding="utf-8") as f:
         for line in itertools.islice(f, 3):
             rec = json.loads(line)
-            feats = featurize(rec)
-            print(f"\n--- {rec['paper']} #{rec['idx']}  label={rec['label']} ---")
-            print("text:", rec["text"][:100])
-            print("n_feats:", len(feats))
-            # print first 15 features sorted, stable demo output
-            for k in sorted(feats)[:15]:
-                print(f"  {k:30s} {feats[k]}")
+            feats = featurize(rec, opts={"w", "reg", "sec", "pos", "bi"})
+            print(f"\n--- {rec['paper']} #{rec['idx']} ---")
+            #just print the structural features and take a look
+            struct_feats = {k: v for k, v in feats.items() if k.startswith(("reg=", "sec=", "pos=", "bi="))}
+            print(struct_feats)
